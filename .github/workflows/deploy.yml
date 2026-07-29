@@ -1,0 +1,148 @@
+name: Homelab deployment via Docker
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+  SSH_URL: ${{ secrets.DEPLOY_SSH_URL }}
+  SSH_USER: ${{ secrets.DEPLOY_USERNAME }}
+  REGISTRY: "registry.azeemwaqar.com"
+  IMAGE_REPO: "registry.azeemwaqar.com/expense-tracker"
+  IMAGE_NAME: "registry.azeemwaqar.com/expense-tracker:${{ github.run_id }}"
+  CONTAINER_NAME: "expense-tracker"
+  # Host paths for the SQLite ledger. These MUST be bind-mounted — see deploy step.
+  DATA_DIR: "/opt/expense-tracker/data"
+  BACKUP_DIR: "/opt/expense-tracker/backups"
+
+jobs:
+
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+
+    - name: Run the test suite
+      run: uv sync --group dev && uv run pytest -q
+
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Starter
+      run: echo "Building $IMAGE_NAME"
+
+    - name: Log in to the registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ secrets.REGISTRY_USERNAME }}
+        password: ${{ secrets.REGISTRY_PASSWORD }}
+
+    - name: Build the Docker Image
+      run: docker build . --file Dockerfile --tag $IMAGE_NAME
+
+    # Pull requests build and test, but stop here — nothing is published or deployed.
+    - name: Push the Docker Image
+      if: github.event_name == 'push'
+      run: docker push $IMAGE_NAME
+
+
+  deploy:
+    needs: build
+    # Without this guard every pull request would deploy to the homelab.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - name: Configure SSH
+      run: |
+        mkdir -p ~/.ssh/
+        echo "$SSH_KEY" > ~/.ssh/deploy_key
+        chmod 600 ~/.ssh/deploy_key
+
+        # Install cloudflared on the runner
+        curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
+        chmod +x /usr/local/bin/cloudflared
+
+        # Configure SSH to route through the tunnel
+        cat >> ~/.ssh/config << EOF
+        Host $SSH_URL
+          ProxyCommand /usr/local/bin/cloudflared access ssh --hostname %h
+          StrictHostKeyChecking no
+        EOF
+
+    - name: Deploy Docker Image
+      env:
+        REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+        REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        # Hostname the agent will use to reach the server. Must match, or every
+        # request fails with HTTP 421 from the DNS-rebinding guard.
+        ALLOWED_HOSTS: ${{ vars.MCP_ALLOWED_HOSTS || 'localhost:8000,127.0.0.1:8000' }}
+      run: |
+        ssh -i ~/.ssh/deploy_key $SSH_USER@$SSH_URL \
+          "CONTAINER_NAME='$CONTAINER_NAME' IMAGE_NAME='$IMAGE_NAME' \
+           IMAGE_REPO='$IMAGE_REPO' REGISTRY='$REGISTRY' \
+           REGISTRY_USERNAME='$REGISTRY_USERNAME' REGISTRY_PASSWORD='$REGISTRY_PASSWORD' \
+           DATA_DIR='$DATA_DIR' BACKUP_DIR='$BACKUP_DIR' ALLOWED_HOSTS='$ALLOWED_HOSTS' \
+           bash -s" << 'EOF'
+        set -euo pipefail
+
+        echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY" -u "$REGISTRY_USERNAME" --password-stdin
+
+        # Pull before touching the running container, so a bad image doesn't take
+        # the service down with nothing to start.
+        docker pull "$IMAGE_NAME"
+
+        # The ledger lives here, on the host. It must survive the rm below.
+        mkdir -p "$DATA_DIR" "$BACKUP_DIR"
+
+        docker stop "$CONTAINER_NAME" || true
+        docker rm "$CONTAINER_NAME" || true
+
+        docker run -d \
+          --name "$CONTAINER_NAME" \
+          --restart=always \
+          -p 127.0.0.1:8000:8000 \
+          -v "$DATA_DIR:/data" \
+          -v "$BACKUP_DIR:/backups" \
+          -e TZ=Asia/Karachi \
+          -e EXPENSE_TRACKER_ALLOWED_HOSTS="$ALLOWED_HOSTS" \
+          "$IMAGE_NAME"
+
+        # Wait for the port to answer; any HTTP status means it is serving.
+        code=000
+        for _ in $(seq 1 30); do
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/mcp || echo 000)
+          [ "$code" != "000" ] && break
+          sleep 2
+        done
+        if [ "$code" = "000" ]; then
+          echo "Deploy failed — server never answered on :8000"
+          docker logs --tail 50 "$CONTAINER_NAME" || true
+          exit 1
+        fi
+        echo "Healthy (HTTP $code)"
+
+        # Only once the new container is healthy: drop older images of this repo,
+        # keeping the one now running so a manual rollback is still possible.
+        docker image ls "$IMAGE_REPO" --format '{{.Repository}}:{{.Tag}}' \
+          | grep -v "^${IMAGE_NAME}$" \
+          | xargs -r docker rmi || true
+
+        docker logout "$REGISTRY" || true
+        EOF

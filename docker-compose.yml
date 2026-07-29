@@ -1,0 +1,12 @@
+services:
+  expense-tracker:
+    build: .
+    image: expense-tracker:latest
+    restart: unless-stopped
+    # Published on loopback only. The MCP endpoint is unauthenticated — anything that
+    # can reach this port can read and edit the ledger, so it must not hit the LAN.
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+      - ./backups:/backups

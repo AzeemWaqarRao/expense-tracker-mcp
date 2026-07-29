@@ -1,0 +1,8 @@
+# Financial data — must never be committed.
+data/
+backups/
+
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
